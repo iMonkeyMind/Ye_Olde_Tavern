@@ -1,0 +1,12 @@
+{
+  "name": "prancing-modem",
+  "version": "1.0.0",
+  "description": "AOL-style D&D tavern chat with metabolism-driven generative NPCs",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
