@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>The Prancing Modem</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<style>html,body{margin:0;padding:0}</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useCallback } = React;
+
+/* =====================================================================
+   THE PRANCING MODEM — a single-player, 1997-AOL-style D&D tavern chat
+   ---------------------------------------------------------------------
+   Mini JS port of the "Living Engine". NPC reactivity is DERIVED from
+   information metabolism — no behavioral overrides:
+
+   * Every message and world event is classified into the 8 information
+     aspects (Se force, Ne novelty, Ni implication, Si comfort, Te fact,
+     Ti order, Fe atmosphere, Fi bond).
+   * Each NPC metabolizes that information through their fixed Γ: the
+     aspect's POSITION in their Model A stack and its DIMENSIONALITY
+     determine the processing stance fed to the LLM as derived fact.
+   * Aspect pressure decays at a rate set by recovery_persistence (1+3ι).
+   * Shell events fire from metabolism thresholds, gating altitude
+     raises through the locked CAPE rule.
+   * Who speaks = pressure salience × position engagement.
+
+   All generation goes through the BACKEND (/api/llm) — the API key
+   lives on the server and never reaches this page.
+   ===================================================================== */
+
+/* ============================ MINI KERNEL ============================ */
+
+const SIB = { ne: "se", se: "ne", ni: "si", si: "ni", te: "fe", fe: "te", ti: "fi", fi: "ti" };
+const OPP = { ne: "ni", ni: "ne", se: "si", si: "se", te: "ti", ti: "te", fe: "fi", fi: "fe" };
+const ATTITUDE = { ne: "extro", se: "extro", te: "extro", fe: "extro", ni: "intro", si: "intro", ti: "intro", fi: "intro" };
+const CLASS = { ne: "n", ni: "n", se: "s", si: "s", te: "t", ti: "t", fe: "f", fi: "f" };
+const RATIONALITY = (e) => (CLASS[e] === "n" || CLASS[e] === "s" ? "irrational" : "rational");
+const ELEMENTS = ["ne", "ni", "se", "si", "te", "ti", "fe", "fi"];
+
+const EGO = {
+  ile: ["ne", "ti"], sei: ["si", "fe"], ese: ["fe", "si"], lii: ["ti", "ne"],
+  eie: ["fe", "ni"], lsi: ["ti", "se"], sle: ["se", "ti"], iei: ["ni", "fe"],
+  see: ["se", "fi"], ili: ["ni", "te"], lie: ["te", "ni"], esi: ["fi", "se"],
+  lse: ["te", "si"], eii: ["fi", "ne"], iee: ["ne", "fi"], sli: ["si", "te"],
+};
+
+function stack(tim) {
+  const [l, c] = EGO[tim];
+  return [l, c, SIB[l], SIB[c], OPP[SIB[l]], OPP[SIB[c]], OPP[l], OPP[c]];
+}
+const positionOf = (tim, el) => stack(tim).indexOf(el) + 1;
+
+function temperament(tim) {
+  const l = EGO[tim][0];
+  const key = ATTITUDE[l] + "_" + RATIONALITY(l);
+  return { extro_irrational: "ep", extro_rational: "ej", intro_irrational: "ip", intro_rational: "ij" }[key];
+}
+
+// Model A positional lattice (ABSOLUTE FREEZE in the source kernel)
+const BANDWIDTH = { 1: 4, 2: 3, 3: 2, 4: 1, 5: 1, 6: 2, 7: 3, 8: 4 };
+const VALUED = new Set([1, 2, 5, 6]);
+const POS_NAME = { 1: "leading", 2: "creative", 3: "role", 4: "vulnerable", 5: "suggestive", 6: "activating", 7: "ignoring", 8: "demonstrative" };
+
+const SHELL_SIGNS = ["premature_translation", "forced_placement", "new_defensive_structure", "residual_fragmentation"];
+const NEXT_PHASE = { release: "leadership_st_tm", leadership_st_tm: "reversion", reversion: "reownership", reownership: "release" };
+
+function newState(tim) {
+  return { rotation: tim, capePhase: "release", shellSigns: [], altitude: 0 };
+}
+
+// Locked event vocabulary: advance_cape | [mark_shell,s] | [clear_shell,s] | noop
+function applyEvent(event, s) {
+  const kind = Array.isArray(event) ? event[0] : event;
+  if (kind === "advance_cape") {
+    if (s.capePhase === "reownership") {
+      const alt = s.shellSigns.length === 0 ? s.altitude + 1 : s.altitude; // ONLY raise rule
+      return { ...s, capePhase: "release", altitude: alt };
+    }
+    return { ...s, capePhase: NEXT_PHASE[s.capePhase] };
+  }
+  if (kind === "mark_shell") {
+    const sign = event[1];
+    if (!SHELL_SIGNS.includes(sign)) throw new Error("FreezeViolation: not a locked sign");
+    return { ...s, shellSigns: [...new Set([...s.shellSigns, sign])].sort() };
+  }
+  if (kind === "clear_shell") {
+    return { ...s, shellSigns: s.shellSigns.filter((x) => x !== event[1]) };
+  }
+  if (kind === "noop") return s;
+  throw new Error("FreezeViolation: not pure-legal: " + kind);
+}
+
+/* ================== RESIDUAL CONTINUUM (higher layer) ================ */
+
+const EXOTIC_FLOOR = 0.05;
+function observables(s, iota0) {
+  const n = s.shellSigns.length;
+  const i = n === 0 ? 0.0 : Math.max(0, Math.min(1, iota0));
+  return {
+    iota: i,
+    diagnostic: n,
+    charge: n === 0 ? 0.0 : EXOTIC_FLOOR + (1 - EXOTIC_FLOOR) * i,
+    persistence: n === 0 ? 1.0 : 1.0 + 3.0 * i,
+    deviation: n === 0 ? 0.0 : i * (n / 4),
+    klass: n === 0 ? "topological" : "exotic",
+    altitude: s.altitude,
+    capePhase: s.capePhase,
+    shellSigns: s.shellSigns,
+  };
+}
+
+/* ============================ ITR CHEMISTRY ========================== */
+function affinity(srcTim, rcvTim) {
+  let score = 0;
+  for (const el of EGO[srcTim]) {
+    const p = positionOf(rcvTim, el);
+    if (p === 1 || p === 2) score += 2;
+    else if (p === 5 || p === 6) score += 1;
+    else if (p === 4) score -= 2;
+    else if (p === 3) score -= 1;
+  }
+  return score; // roughly -4 .. +4
+}
+
+/* ================= INFORMATION ASPECTS OF THE ROOM =================== */
+
+const ASPECT_DESC = {
+  se: "raw force — physical threat, confrontation, weapons, bodies in motion",
+  si: "comfort — the hearth, food, drink, bodily ease or its disruption",
+  ne: "strange novelty — unknown objects, bizarre possibilities, what-is-that",
+  ni: "implication — omens, where this leads, the shape of what's coming",
+  te: "hard fact — logistics, prices, practical consequence, who-does-what",
+  ti: "order — rules, house law, consistency, whether this is permitted",
+  fe: "the room's emotional weather — shared mood, alarm, celebration",
+  fi: "personal bonds — kindness or insult aimed at a particular person, character judged",
+};
+
+const POS_STANCE = {
+  1: "you process this at full 4D bandwidth: fluent, confident, immediately in command of it — this is YOUR element",
+  2: "you convert it into output almost reflexively (3D) — you act on it, make something of it",
+  3: "you manage a strained, socially-correct handling (2D) — it costs visible effort",
+  4: "this lands on your 1D blind spot — it pierces; you have almost no machinery for it: overwhelm, denial, or clumsy flailing",
+  5: "you feel this keenly but can't process it yourself (1D) — you instinctively look to someone stronger in it to handle it",
+  6: "you leap at it eagerly but unevenly (2D) — sometimes overdoing it",
+  7: "you could process it (3D) but pointedly dismiss it as beneath attention",
+  8: "you handle it offhandedly in the background (4D) without ceremony or interest",
+};
+
+const POS_ENGAGE = { 1: 1.6, 2: 1.4, 3: 0.9, 4: 0.7, 5: 1.1, 6: 1.2, 7: 0.4, 8: 1.0 };
+
+const ZERO_PRESSURE = () => Object.fromEntries(ELEMENTS.map((e) => [e, 0]));
+
+function addPressure(p, vec, scale = 1) {
+  for (const e of ELEMENTS) p[e] = Math.min(1, (p[e] || 0) + (vec[e] || 0) * scale);
+}
+
+function salience(tim, p, el) {
+  const pos = positionOf(tim, el);
+  return (p[el] || 0) * (VALUED.has(pos) ? 1.15 : 0.85);
+}
+
+function metabolismReport(npc, p, altitude) {
+  const rows = ELEMENTS
+    .map((el) => ({ el, s: salience(npc.tim, p, el), pos: positionOf(npc.tim, el) }))
+    .filter((r) => r.s >= 0.15)
+    .sort((a, b) => b.s - a.s)
+    .slice(0, 3);
+  if (!rows.length) return { lines: ["the room is quiet; nothing presses on you right now"], top: 0, topRow: null };
+  const lines = rows.map((r, i) => {
+    const dim = `${BANDWIDTH[r.pos]}D model-A${altitude > 0 ? ` + radial ${altitude} (independent, steadying)` : ""}`;
+    return `${i === 0 ? "strongest signal" : "also present"}: ${ASPECT_DESC[r.el]} — intensity ${r.s.toFixed(2)}. In YOUR stack this is position ${r.pos} (${POS_NAME[r.pos]}, ${dim}): ${POS_STANCE[r.pos]}.`;
+  });
+  return { lines, top: rows[0].s, topRow: rows[0] };
+}
+
+/* ======= METABOLISM -> PURE EVENTS (shell thresholds, derived) ======= */
+
+function metabolizeShells(agents, cast, pressureMap, targetName) {
+  for (const c of cast) {
+    const p = pressureMap[c.name];
+    let s = agents[c.name];
+    const vulEl = stack(c.tim)[3];
+    if ((p[vulEl] || 0) >= 0.55 && !s.shellSigns.includes("residual_fragmentation")) {
+      s = applyEvent(["mark_shell", "residual_fragmentation"], s);
+    }
+    if (targetName === c.name && (p.se || 0) >= 0.6 && !s.shellSigns.includes("forced_placement")) {
+      s = applyEvent(["mark_shell", "forced_placement"], s);
+    }
+    const sePos = positionOf(c.tim, "se");
+    const threat = (p.se || 0) + 0.5 * (p.ni || 0);
+    if (threat >= 0.8 && BANDWIDTH[sePos] <= 2 && !s.shellSigns.includes("new_defensive_structure")) {
+      s = applyEvent(["mark_shell", "new_defensive_structure"], s);
+    }
+    const soothe = salience(c.tim, p, "si") + salience(c.tim, p, "fe");
+    if (soothe >= 0.7 && s.shellSigns.length > 0 && Math.random() < 0.6) {
+      const sign = s.shellSigns[Math.floor(Math.random() * s.shellSigns.length)];
+      s = applyEvent(["clear_shell", sign], s);
+    }
+    agents[c.name] = s;
+  }
+}
+
+/* ====================== LLM (backend proxy only) =====================
+   The browser never sees an API key. The server holds it and exposes
+   POST /api/llm {prompt, temperature} -> {text}.                       */
+
+async function callLLM(prompt, temperature) {
+  const res = await fetch("/api/llm", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, temperature }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+  return (data.text || "").trim();
+}
+
+/* =================== ASPECT CLASSIFIER (the room's senses) =========== */
+
+async function classifyAspects(text, castNames) {
+  const prompt = `Classify one chatroom message into information-aspect intensities (socionics-style). Message:
+"${text.slice(0, 300)}"
+
+Aspects (0.0-1.0 each; most should be 0):
+se = physical force, threat, violence, weapons, grabbing, confrontation
+si = comfort, food, drink, bodily state, mess/filth (disruption of comfort scores high)
+ne = strange novelty, unknown objects, wild ideas
+ni = ominous implication, foreboding, where-this-leads
+te = practical facts, logistics, money, requests for information
+ti = rules, order, permissions, arguments about correctness
+fe = emotional broadcast: greeting, alarm, celebration, addressing the whole room
+fi = personal kindness/insult/judgment aimed at a specific person
+
+Also: "target" = which of these names the message is aimed at, or null: ${castNames.join(", ")}.
+
+Reply with ONLY minified JSON, no prose, exactly like:
+{"target":null,"aspects":{"se":0,"si":0,"ne":0,"ni":0,"te":0,"ti":0,"fe":0,"fi":0}}`;
+  const raw = (await callLLM(prompt, 0)).replace(/```json|```/g, "").trim();
+  const parsed = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
+  const vec = ZERO_PRESSURE();
+  for (const e of ELEMENTS) vec[e] = Math.max(0, Math.min(1, Number(parsed.aspects?.[e]) || 0));
+  const target = castNames.includes(parsed.target) ? parsed.target : null;
+  return { vec, target };
+}
+
+/* ========================= FLAVOR DICTIONARIES ======================= */
+
+const EL_VOICE = {
+  ne: "riffs on wild possibilities and tangents",
+  ni: "speaks in omens, dreams and slow foresight",
+  se: "blunt, physical, quick to dare or challenge",
+  si: "dwells on comfort, the ale, the hearth, the stew",
+  te: "cites prices, logistics, and hard facts",
+  ti: "precise, rules-lawyering, corrects people",
+  fe: "plays to the whole room, rallies moods",
+  fi: "measures everyone's character, fierce loyalties",
+};
+const TEMPO = {
+  ep: "bursts of short excitable lines",
+  ej: "confident declarative lines",
+  ip: "meandering, unhurried lines",
+  ij: "measured, deliberate lines",
+};
+const SIGN_FLAVOR = {
+  premature_translation: "blurted something before it was ready and is embarrassed about it",
+  forced_placement: "feels cornered / shoved into a role tonight",
+  new_defensive_structure: "has thrown up walls and is guarded",
+  residual_fragmentation: "is scattered, thoughts in pieces",
+};
+const PHASE_FLAVOR = {
+  release: "letting go of the day, loosening up",
+  leadership_st_tm: "taking charge of the moment, holding court",
+  reversion: "sliding back into old habits and old grudges",
+  reownership: "gathering themself, owning their story",
+};
+
+/* =============================== THE CAST ============================ */
+
+const CAST = [
+  { name: "BarkeepMoss", tim: "sli", iota: 0.15, color: "#7a4a12", role: "the innkeep of the Prancing Modem; keeps order, polishes tankards, hears everything" },
+  { name: "SirTankard77", tim: "sle", iota: 0.7, color: "#a00000", role: "a rowdy sellsword between contracts, arm-wrestles strangers, brags about the goblin wars" },
+  { name: "MystraDreamz", tim: "iei", iota: 0.55, color: "#7000a0", role: "a moon-eyed seer who reads fates in spilled ale and speaks mostly in portents" },
+  { name: "LuteBoi2000", tim: "iee", iota: 0.4, color: "#00700a", role: "a hyperactive bard workshopping ballads on the crowd, desperate for a patron" },
+  { name: "GrimmaHexe", tim: "ili", iota: 0.8, color: "#404050", role: "a doom-saying alchemist nursing one drink for three hours, certain the comet means ruin" },
+  { name: "xXPaladinXx", tim: "esi", iota: 0.3, color: "#00408f", role: "a stern young paladin of the Dawnmother, disapproves of gambling, secretly loves the gossip" },
+];
+const CAST_NAMES = CAST.map((c) => c.name);
+
+/* ================= DMG-INSPIRED TAVERN DEMAND DECK =================== */
+
+const DEMAND_DECK = [
+  { host: "A hooded stranger takes the corner table without a word.", vec: { ne: 0.6, ni: 0.5, fi: 0.2 } },
+  { host: "The hearth-fire spits green for a moment. The room goes quiet.", vec: { ne: 0.7, ni: 0.6 } },
+  { host: "BarkeepMoss rings the bell: a round of small-beer on the house!", vec: { si: 0.7, fe: 0.5 } },
+  { host: "Two farmhands start shoving near the dartboard.", vec: { se: 0.55, fe: 0.3 } },
+  { host: "A courier bursts in: goblin sign on the north road, three days old.", vec: { ni: 0.5, te: 0.45, se: 0.3 } },
+  { host: "LuteBoi2000 strikes up 'The Ballad of the Copper Gryphon.'", vec: { fe: 0.6, si: 0.3 } },
+  { host: "Rain hammers the shutters. The candles gutter and steady.", vec: { si: 0.4, ni: 0.2 } },
+  { host: "The town watch pokes a head in, counts the room, and leaves.", vec: { ti: 0.35, se: 0.2 } },
+];
+
+/* ============================ SOUND (tiny) =========================== */
+
+function blip(kind) {
+  try {
+    const ctx = blip._ctx || (blip._ctx = new (window.AudioContext || window.webkitAudioContext)());
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = "square";
+    o.frequency.value = kind === "join" ? 220 : kind === "host" ? 330 : 660;
+    g.gain.setValueAtTime(0.04, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.12);
+    o.connect(g).connect(ctx.destination);
+    o.start();
+    o.stop(ctx.currentTime + 0.13);
+  } catch (e) { /* audio unavailable; fine */ }
+}
+
+/* ========================= PROMPT CONSTRUCTION ======================= */
+
+function personaBlock(npc, obs, relHint, report) {
+  const [lead, crea] = EGO[npc.tim];
+  const pipeStrain = report.topRow ? report.top * (1 - BANDWIDTH[report.topRow.pos] / 4) : 0;
+  const voltage = Math.min(1, obs.charge + report.top * 0.6);
+  const dev = Math.min(1, obs.deviation + pipeStrain);
+  const unruly =
+    dev < 0.15 ? "composed; clean typing" :
+    dev < 0.35 ? "slightly loose; casual typos ok" :
+    dev < 0.6 ? "unruly; some CAPS, typos, impulsive sends" :
+    "chaotic; messy typing, caps bursts, may double-send fragments in one line";
+  const signs = obs.shellSigns.map((s) => SIGN_FLAVOR[s]).join("; ") || "none — clear-headed tonight";
+  return [
+    `SCREEN NAME: ${npc.name}`,
+    `CHARACTER: ${npc.role}.`,
+    `VOICE: primarily ${EL_VOICE[lead]}; secondarily ${EL_VOICE[crea]}. Pacing: ${TEMPO[temperament(npc.tim)]}.`,
+    `HOW YOU METABOLIZE THE ROOM RIGHT NOW (derived from your information stack — this IS your reaction; render it):`,
+    ...report.lines.map((l) => `- ${l}`),
+    `STATE:`,
+    `- emotional voltage ${voltage.toFixed(2)} of 1 (0=flat, 1=fully lit)`,
+    `- typing discipline: ${unruly}`,
+    `- topic grip ${obs.persistence.toFixed(1)} (above 2.5: your fixation keeps leaking into HOW you say things; near 1: drop topics easily)`,
+    `- current arc: ${PHASE_FLAVOR[obs.capePhase]}`,
+    `- burdens tonight: ${signs}`,
+    `- hard-won calm (altitude): ${obs.altitude} (each point = visibly more settled and generous)`,
+    relHint ? `RELATIONSHIP: ${relHint}` : "",
+  ].filter(Boolean).join("\n");
+}
+
+async function generateLine(npc, obs, chatLog, relHint, playerName, report) {
+  const recent = chatLog.slice(-14).map((m) =>
+    m.kind === "host" ? `OnlineHost: *** ${m.text} ***` : `${m.name}: ${m.text}`
+  ).join("\n");
+
+  const prompt = `You are roleplaying ONE character in a 1997 AOL-style chatroom that is a fantasy tavern called The Prancing Modem. Everyone types like it's a 90s chatroom (lowercase, asterisk *emotes*, abbreviations) but the WORLD is D&D-flavored medieval fantasy — no modern references, no real brands, no real people.
+
+${personaBlock(npc, obs, relHint, report)}
+
+RECENT ROOM LOG (newest last):
+${recent || "(the room just opened)"}
+
+The mortal visitor's screen name is ${playerName}.
+
+Write ${npc.name}'s NEXT single chat message. Rules:
+- ONE message only, max ~25 words. No quotation marks around it. No name prefix.
+- The metabolism report above is your reaction — embody its stance toward the strongest signal in the newest lines.
+- Stay in fantasy register with 90s-chatroom typing style.
+- Emotes look like *wipes down the bar* inline.
+Reply with ONLY the message text.`;
+
+  const text = await callLLM(prompt, 0.9);
+  if (!text) throw new Error("empty");
+  return text.replace(/^["']|["']$/g, "").split("\n")[0].slice(0, 240);
+}
+
+const FALLBACKS = ["*sips ale*", "*stares into the fire*", "brb the stew is talking to me", "*polishes a tankard slowly*", "hm."];
+
+/* =============================== 95 CHROME =========================== */
+
+const S = {
+  desktop: { minHeight: "100vh", background: "#008080", display: "flex", alignItems: "center", justifyContent: "center", padding: 12, fontFamily: "Tahoma, 'MS Sans Serif', Geneva, sans-serif" },
+  win: { background: "#c0c0c0", border: "2px solid", borderColor: "#ffffff #404040 #404040 #ffffff", boxShadow: "1px 1px 0 #000", width: "100%", maxWidth: 760, display: "flex", flexDirection: "column" },
+  title: { background: "linear-gradient(90deg,#000080,#1084d0)", color: "#fff", fontWeight: "bold", fontSize: 12, padding: "3px 6px", display: "flex", alignItems: "center", justifyContent: "space-between", userSelect: "none" },
+  tbtn: { width: 16, height: 14, background: "#c0c0c0", border: "1px solid", borderColor: "#ffffff #404040 #404040 #ffffff", fontSize: 9, lineHeight: "11px", textAlign: "center", color: "#000", marginLeft: 2, cursor: "default" },
+  inset: { background: "#fff", border: "2px solid", borderColor: "#404040 #ffffff #ffffff #404040" },
+  btn: { background: "#c0c0c0", border: "2px solid", borderColor: "#ffffff #404040 #404040 #ffffff", padding: "3px 14px", fontSize: 12, fontFamily: "inherit", cursor: "pointer" },
+  status: { display: "flex", gap: 4, padding: "3px 4px", fontSize: 11 },
+  statusCell: { border: "1px solid", borderColor: "#808080 #ffffff #ffffff #808080", padding: "2px 8px", background: "#c0c0c0", whiteSpace: "nowrap" },
+};
+
+/* ================================ APP ================================ */
+
+function PrancingModem() {
+  const [screen, setScreen] = useState("signon"); // signon | dialing | room
+  const [playerName, setPlayerName] = useState("");
+  const [nameInput, setNameInput] = useState("Wanderer" + (100 + Math.floor(Math.random() * 899)));
+  const [dialLines, setDialLines] = useState([]);
+  const [log, setLog] = useState([]); // {kind: chat|host, name, color, text}
+  const [input, setInput] = useState("");
+  const [soundOn, setSoundOn] = useState(true);
+  const [profileFor, setProfileFor] = useState(null);
+  const [present, setPresent] = useState([]);
+  const [busy, setBusy] = useState(false);
+
+  const agentsRef = useRef({});           // name -> pure state
+  const pressureRef = useRef({});         // name -> aspect pressure vector (higher layer)
+  const targetRef = useRef(null);
+  const lastSpeakerRef = useRef(null);
+  const lastCardRef = useRef(null);
+  const logRef = useRef([]);
+  const linesSinceEventRef = useRef(0);
+  const soundRef = useRef(true);
+  const chatEndRef = useRef(null);
+  const aliveRef = useRef(true);
+  const ambientTimerRef = useRef(null);
+  const generatingRef = useRef(false);
+  const serverInfoRef = useRef(null);
+
+  soundRef.current = soundOn;
+
+  const pushLog = useCallback((entry) => {
+    logRef.current = [...logRef.current, entry];
+    setLog(logRef.current);
+    if (soundRef.current) blip(entry.kind === "host" ? "host" : entry.kind === "join" ? "join" : "msg");
+  }, []);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [log]);
+
+  useEffect(() => {
+    fetch("/api/info").then((r) => r.json()).then((info) => { serverInfoRef.current = info; }).catch(() => {});
+    return () => { aliveRef.current = false; clearTimeout(ambientTimerRef.current); };
+  }, []);
+
+  /* ------------------------- sign-on sequence ------------------------ */
+  function signOn() {
+    const name = nameInput.trim().slice(0, 16) || "Wanderer";
+    setPlayerName(name);
+    setScreen("dialing");
+    const spirit = serverInfoRef.current?.model || "the house spirit";
+    const seq = [
+      "Initializing crystal modem...",
+      "Dialing the Weave... ~ATDT 1-800-TAVERN",
+      "*screech* *bong bong* *hisss*",
+      `Handshaking with familiar spirit: ${spirit}...`,
+      "Connected at 2400 baud.",
+      "Entering realm: The Prancing Modem...",
+    ];
+    seq.forEach((line, i) => setTimeout(() => setDialLines((d) => [...d, line]), 550 * (i + 1)));
+    setTimeout(() => enterRoom(name), 550 * (seq.length + 1));
+  }
+
+  function enterRoom(name) {
+    const agents = {};
+    const pressure = {};
+    for (const c of CAST) { agents[c.name] = newState(c.tim); pressure[c.name] = ZERO_PRESSURE(); }
+    // give the night some starting texture
+    agents["SirTankard77"] = applyEvent(["mark_shell", "forced_placement"], agents["SirTankard77"]);
+    agents["GrimmaHexe"] = applyEvent(["mark_shell", "residual_fragmentation"], agents["GrimmaHexe"]);
+    agents["GrimmaHexe"] = applyEvent(["mark_shell", "new_defensive_structure"], agents["GrimmaHexe"]);
+    agents["MystraDreamz"] = applyEvent(["mark_shell", "premature_translation"], agents["MystraDreamz"]);
+    agentsRef.current = agents;
+    pressureRef.current = pressure;
+    setScreen("room");
+    setPresent([]);
+    CAST.forEach((c, i) =>
+      setTimeout(() => {
+        if (!aliveRef.current) return;
+        setPresent((p) => [...p, c.name]);
+        pushLog({ kind: "host", text: `${c.name} has entered the room.` });
+      }, 420 * (i + 1))
+    );
+    setTimeout(() => {
+      if (!aliveRef.current) return;
+      setPresent((p) => [...p, name]);
+      pushLog({ kind: "host", text: `${name} has entered the room.` });
+      scheduleAmbient(2500);
+    }, 420 * (CAST.length + 1) + 300);
+  }
+
+  /* ----------------------- engine bookkeeping ------------------------ */
+
+  function tavernMood() {
+    return CAST.reduce((sum, c) => {
+      const s = agentsRef.current[c.name];
+      const obs = s ? observables(s, c.iota) : { deviation: 0 };
+      const p = pressureRef.current[c.name] || ZERO_PRESSURE();
+      const top = Math.max(...ELEMENTS.map((e) => salience(c.tim, p, e)));
+      return sum + obs.deviation + top * 0.3;
+    }, 0);
+  }
+
+  function injectRoomInformation(vec, target) {
+    for (const c of CAST) addPressure(pressureRef.current[c.name], vec);
+    targetRef.current = target || null;
+    metabolizeShells(agentsRef.current, CAST, pressureRef.current, targetRef.current);
+  }
+
+  function decayPressure() {
+    for (const c of CAST) {
+      const obs = observables(agentsRef.current[c.name], c.iota);
+      const retain = 1 - 0.5 / obs.persistence;
+      const p = pressureRef.current[c.name];
+      for (const e of ELEMENTS) p[e] *= retain;
+    }
+  }
+
+  function advanceScene() {
+    const agents = agentsRef.current;
+    const hot = tavernMood() > 1.4;
+    for (const c of CAST) {
+      const before = agents[c.name];
+      const after = applyEvent("advance_cape", before);
+      agents[c.name] = after;
+      if (after.altitude > before.altitude && !hot) {
+        pushLog({ kind: "host", text: `${c.name} seems lighter of heart. (a burden lifts — altitude ${after.altitude})` });
+      }
+    }
+    const mood = tavernMood();
+    const pool = (mood > 1.4 ? DEMAND_DECK.slice(0, 5) : DEMAND_DECK).filter((c) => c !== lastCardRef.current);
+    const card = pool[Math.floor(Math.random() * pool.length)];
+    lastCardRef.current = card;
+    pushLog({ kind: "host", text: card.host });
+    injectRoomInformation(card.vec, null); // NPC reactions to the event: pure metabolism
+  }
+
+  function pickSpeaker(replyToName) {
+    const pool = CAST.filter((c) => c.name !== replyToName && c.name !== lastSpeakerRef.current);
+    const weights = (pool.length ? pool : CAST.filter((c) => c.name !== replyToName)).map((c) => {
+      const obs = observables(agentsRef.current[c.name], c.iota);
+      const p = pressureRef.current[c.name];
+      let engage = 0;
+      for (const e of ELEMENTS) {
+        const s = salience(c.tim, p, e);
+        if (s > engage * 0.8) engage = Math.max(engage, s * POS_ENGAGE[positionOf(c.tim, e)]);
+      }
+      let w = 0.25 + obs.charge + engage;
+      if (replyToName && CAST.some((x) => x.name === replyToName)) {
+        const other = CAST.find((x) => x.name === replyToName);
+        w += Math.abs(affinity(c.tim, other.tim)) * 0.25;
+      }
+      return { c, w };
+    });
+    const total = weights.reduce((s, x) => s + x.w, 0);
+    let r = Math.random() * total;
+    for (const x of weights) { r -= x.w; if (r <= 0) return x.c; }
+    return weights[weights.length - 1].c;
+  }
+
+  function relationshipHint(speaker, targetName) {
+    const target = CAST.find((x) => x.name === targetName);
+    if (!target) return `${targetName} is a mortal visitor; treat them as a curiosity.`;
+    const a = affinity(speaker.tim, target.tim);
+    if (a >= 3) return `you genuinely vibe with ${targetName}; back them up.`;
+    if (a >= 1) return `you're warm toward ${targetName}.`;
+    if (a <= -3) return `${targetName} gets deeply under your skin; needle them.`;
+    if (a <= -1) return `${targetName} mildly irritates you.`;
+    return `you're neutral on ${targetName}.`;
+  }
+
+  async function npcSpeak(replyToName) {
+    if (generatingRef.current || !aliveRef.current) return;
+    generatingRef.current = true;
+    setBusy(true);
+    try {
+      const speaker = pickSpeaker(replyToName);
+      const obs = observables(agentsRef.current[speaker.name], speaker.iota);
+      const report = metabolismReport(speaker, pressureRef.current[speaker.name], obs.altitude);
+      const lastChat = [...logRef.current].reverse().find((m) => m.kind === "chat" && m.name !== speaker.name);
+      const hint = relationshipHint(speaker, replyToName || (lastChat ? lastChat.name : playerName));
+      let text;
+      try {
+        text = await generateLine(speaker, obs, logRef.current, hint, playerName, report);
+      } catch (e) {
+        text = FALLBACKS[Math.floor(Math.random() * FALLBACKS.length)];
+      }
+      if (!aliveRef.current) return;
+      lastSpeakerRef.current = speaker.name;
+      pushLog({ kind: "chat", name: speaker.name, color: speaker.color, text });
+      // a speaker RADIATES their leading aspect into the room, then all
+      // cool at their persistence-derived rate
+      const radiate = ZERO_PRESSURE();
+      radiate[EGO[speaker.tim][0]] = obs.charge * 0.25;
+      for (const c of CAST) if (c.name !== speaker.name) addPressure(pressureRef.current[c.name], radiate);
+      decayPressure();
+      linesSinceEventRef.current += 1;
+      if (linesSinceEventRef.current >= 4) {
+        linesSinceEventRef.current = 0;
+        advanceScene();
+      }
+    } finally {
+      generatingRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  function scheduleAmbient(delay) {
+    clearTimeout(ambientTimerRef.current);
+    ambientTimerRef.current = setTimeout(async () => {
+      if (!aliveRef.current || screenRefValue() !== "room") return;
+      await npcSpeak(null);
+      scheduleAmbient(9000 + Math.random() * 9000);
+    }, delay);
+  }
+  const screenStateRef = useRef(screen);
+  screenStateRef.current = screen;
+  const screenRefValue = () => screenStateRef.current;
+
+  async function sendPlayerMessage() {
+    const text = input.trim();
+    if (!text) return;
+    setInput("");
+    pushLog({ kind: "chat", name: playerName, color: "#000000", text });
+    linesSinceEventRef.current += 1;
+    setBusy(true);
+    try {
+      const { vec, target } = await classifyAspects(text, CAST_NAMES);
+      injectRoomInformation(vec, target);
+    } catch (e) { /* classification failed; the room heard noise */ }
+    setBusy(false);
+    await npcSpeak(playerName);
+    const stillLoud = tavernMood() > 0.9;
+    if (stillLoud || Math.random() < 0.5) await npcSpeak(playerName);
+    scheduleAmbient(8000 + Math.random() * 8000);
+  }
+
+  /* ------------------------------ views ------------------------------ */
+
+  if (screen === "signon" || screen === "dialing") {
+    return (
+      <div style={S.desktop}>
+        <div style={{ ...S.win, maxWidth: 420 }}>
+          <div style={S.title}>
+            <span>⚔ Realm Online — Sign On</span>
+            <span style={{ display: "flex" }}><div style={S.tbtn}>_</div><div style={S.tbtn}>×</div></span>
+          </div>
+          <div style={{ padding: 16, textAlign: "center" }}>
+            <div style={{ fontFamily: "'Times New Roman', serif", fontSize: 26, fontWeight: "bold", color: "#000080" }}>
+              The Prancing Modem
+            </div>
+            <div style={{ fontSize: 11, marginTop: 2, marginBottom: 14, color: "#404040" }}>
+              a tavern &amp; chatroom · est. 1347 (third age)
+            </div>
+            {screen === "signon" ? (
+              <React.Fragment>
+                <div style={{ fontSize: 12, textAlign: "left", marginBottom: 4 }}>Screen Name:</div>
+                <input
+                  value={nameInput}
+                  onChange={(e) => setNameInput(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && signOn()}
+                  maxLength={16}
+                  style={{ ...S.inset, width: "100%", boxSizing: "border-box", padding: "4px 6px", fontSize: 13, fontFamily: "inherit" }}
+                />
+                <div style={{ marginTop: 14 }}>
+                  <button style={{ ...S.btn, fontWeight: "bold" }} onClick={signOn}>Sign On</button>
+                </div>
+                <div style={{ fontSize: 10, color: "#606060", marginTop: 12 }}>
+                  6 patrons currently inside · candlelight guaranteed
+                </div>
+              </React.Fragment>
+            ) : (
+              <div style={{ ...S.inset, textAlign: "left", fontFamily: "'Courier New', monospace", fontSize: 12, padding: 8, minHeight: 110, background: "#000", color: "#00c000" }}>
+                {dialLines.map((l, i) => <div key={i}>{l}</div>)}
+                <span style={{ background: "#00c000" }}>&nbsp;</span>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const mood = tavernMood();
+  const moodLabel = mood < 0.5 ? "cozy" : mood < 1.4 ? "lively" : mood < 2.2 ? "rowdy" : "POWDER KEG";
+  const profNpc = profileFor ? CAST.find((c) => c.name === profileFor) : null;
+  const profObs = profNpc ? observables(agentsRef.current[profNpc.name], profNpc.iota) : null;
+  const profReport = profNpc ? metabolismReport(profNpc, pressureRef.current[profNpc.name] || ZERO_PRESSURE(), profObs.altitude) : null;
+
+  return (
+    <div style={S.desktop}>
+      <div style={{ ...S.win, height: "min(92vh, 640px)" }}>
+        <div style={S.title}>
+          <span>🍺 Town Square &gt; The Prancing Modem Tavern</span>
+          <span style={{ display: "flex" }}>
+            <div style={S.tbtn} onClick={() => setSoundOn((s) => !s)} title="toggle sound">{soundOn ? "♪" : "∅"}</div>
+            <div style={S.tbtn}>_</div><div style={S.tbtn}>×</div>
+          </span>
+        </div>
+
+        <div style={{ display: "flex", gap: 12, padding: "2px 8px", fontSize: 12, borderBottom: "1px solid #808080" }}>
+          <span><u>F</u>ile</span><span><u>E</u>dit</span><span><u>Q</u>uests</span><span><u>H</u>elp</span>
+        </div>
+
+        <div style={{ display: "flex", flex: 1, minHeight: 0, padding: 4, gap: 4 }}>
+          <div style={{ ...S.inset, flex: 1, overflowY: "auto", padding: "6px 8px", fontFamily: "'Times New Roman', serif", fontSize: 15, lineHeight: 1.45 }}>
+            {log.map((m, i) =>
+              m.kind === "host" ? (
+                <div key={i} style={{ color: "#808080", fontStyle: "italic", fontSize: 13 }}>
+                  <b style={{ color: "#a00000", fontStyle: "normal" }}>OnlineHost:</b> *** {m.text} ***
+                </div>
+              ) : (
+                <div key={i}>
+                  <b style={{ color: m.color, cursor: CAST.some((c) => c.name === m.name) ? "pointer" : "default" }}
+                     onClick={() => CAST.some((c) => c.name === m.name) && setProfileFor(m.name)}>
+                    {m.name}:
+                  </b>{" "}
+                  {m.text}
+                </div>
+              )
+            )}
+            {busy && <div style={{ color: "#b0b0b0", fontSize: 12, fontStyle: "italic" }}>· · ·</div>}
+            <div ref={chatEndRef} />
+          </div>
+
+          <div style={{ width: 150, display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ fontSize: 11, fontWeight: "bold", padding: "2px 2px 0" }}>People Here: {present.length}</div>
+            <div style={{ ...S.inset, flex: 1, overflowY: "auto", fontSize: 12, padding: 4 }}>
+              {present.map((n) => {
+                const c = CAST.find((x) => x.name === n);
+                return (
+                  <div key={n}
+                       style={{ padding: "1px 3px", cursor: c ? "pointer" : "default", color: c ? c.color : "#000", fontWeight: n === playerName ? "bold" : "normal" }}
+                       onClick={() => c && setProfileFor(n)}
+                       title={c ? "Get Profile" : "you"}>
+                    {n}
+                  </div>
+                );
+              })}
+            </div>
+            <div style={{ fontSize: 10, color: "#404040", padding: "0 2px 2px" }}>double-click a name?<br/>just click. it's 2026 somewhere.</div>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 4, padding: "0 4px 4px", alignItems: "stretch" }}>
+          <input
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && sendPlayerMessage()}
+            placeholder="speak, traveler..."
+            style={{ ...S.inset, flex: 1, padding: "5px 8px", fontSize: 14, fontFamily: "'Times New Roman', serif" }}
+          />
+          <button style={{ ...S.btn, fontWeight: "bold" }} onClick={sendPlayerMessage}>Send</button>
+        </div>
+
+        <div style={S.status}>
+          <div style={S.statusCell}>🕯 Tavern Mood: <b>{moodLabel}</b> ({mood.toFixed(2)})</div>
+          <div style={{ ...S.statusCell, flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+            Γ locked · pure events only · metabolism-derived · key server-side
+          </div>
+        </div>
+      </div>
+
+      {profNpc && profObs && (
+        <div style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.25)" }}
+             onClick={() => setProfileFor(null)}>
+          <div style={{ ...S.win, maxWidth: 360 }} onClick={(e) => e.stopPropagation()}>
+            <div style={S.title}>
+              <span>Member Profile — {profNpc.name}</span>
+              <div style={S.tbtn} onClick={() => setProfileFor(null)}>×</div>
+            </div>
+            <div style={{ padding: 10, fontSize: 12 }}>
+              <div style={{ fontFamily: "'Times New Roman', serif", fontSize: 15, marginBottom: 6 }}>
+                <b style={{ color: profNpc.color }}>{profNpc.name}</b> · {profNpc.tim.toUpperCase()} · {temperament(profNpc.tim).toUpperCase()}
+              </div>
+              <div style={{ marginBottom: 8, color: "#303030" }}>{profNpc.role}</div>
+              <table style={{ fontSize: 11, borderCollapse: "collapse", width: "100%" }}>
+                <tbody>
+                  {[
+                    ["Class", profObs.klass],
+                    ["Arc (CAPE)", PHASE_FLAVOR[profObs.capePhase]],
+                    ["Altitude", String(profObs.altitude)],
+                    ["Voltage (charge)", profObs.charge.toFixed(2)],
+                    ["Topic grip", profObs.persistence.toFixed(1)],
+                    ["Unruliness", profObs.deviation.toFixed(2)],
+                    ["Burdens", profObs.shellSigns.length ? profObs.shellSigns.map((s) => SIGN_FLAVOR[s]).join("; ") : "none"],
+                    ["Metabolizing", profReport.topRow ? `${profReport.topRow.el.toUpperCase()} at pos ${profReport.topRow.pos} (${POS_NAME[profReport.topRow.pos]})` : "quiet"],
+                  ].map(([k, v]) => (
+                    <tr key={k}>
+                      <td style={{ border: "1px solid #a0a0a0", padding: "2px 6px", background: "#d8d8d8", whiteSpace: "nowrap" }}>{k}</td>
+                      <td style={{ border: "1px solid #a0a0a0", padding: "2px 6px" }}>{v}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div style={{ fontSize: 10, color: "#707070", marginTop: 8 }}>
+                Quote: "residual intensity never enters pure state." — the Engine
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<PrancingModem />);
+</script>
+</body>
+</html>
